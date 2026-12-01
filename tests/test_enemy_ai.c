@@ -162,7 +162,13 @@ void test_guard_chase_uses_player_direction_and_moves_at_alert_speed(void)
             1.57079632679f, WOLF_DIFFICULTY_HARD, false, false, &events));
     }
     TEST_ASSERT_TRUE(actors[0].tile_x < 4u);
-    TEST_ASSERT_EQUAL_INT(WOLF_ACTOR_DIRECTION_WEST, actors[0].movement_direction);
+    /*
+     * SelectDodgeDir prefers a diagonal towards the player. The guard still
+     * moves west, but its original dodge choice can include a northward step.
+     */
+    TEST_ASSERT_TRUE(
+        actors[0].movement_direction == WOLF_ACTOR_DIRECTION_WEST ||
+        actors[0].movement_direction == WOLF_ACTOR_DIRECTION_NORTH_WEST);
     TEST_ASSERT_TRUE(actors[0].position_x < tile_centre(4u, 8u));
 
     wolf_actor_collection_destroy(actors);
