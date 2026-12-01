@@ -827,7 +827,7 @@ int main(int argc, char *argv[])
                             actors, actor_count, &world,
                             camera.position[0], camera.position[2]) ||
                         !wolf_actor_collection_update_tic(actors, actor_count)) {
-                        fprintf(stderr, "Enemy AI, actor movement or state update failed.\\n");
+                        fprintf(stderr, "Enemy AI, actor movement or state update failed.\n");
                         running = 0;
                     }
                     if (enemy_events.player_killed &&
@@ -926,7 +926,7 @@ int main(int argc, char *argv[])
                     scene_quads = NULL;
                     actor_count = 0u;
                     if (!wolf_world_state_init(&world, &level, texture_page_count)) {
-                        fprintf(stderr, "Could not reset the current level after player death.\\n");
+                        fprintf(stderr, "Could not reset the current level after player death.\n");
                         running = 0;
                     } else {
                         world.player = saved_player;
@@ -940,7 +940,7 @@ int main(int argc, char *argv[])
                             !update_model_instances(
                                 renderer, &world, options.difficulty, &voxel_scene,
                                 actors, actor_count)) {
-                            fprintf(stderr, "Could not rebuild the current level after player death.\\n");
+                            fprintf(stderr, "Could not rebuild the current level after player death.\n");
                             running = 0;
                         } else {
                             geometry_revision = wolf_world_state_geometry_revision(&world);
@@ -962,7 +962,7 @@ int main(int argc, char *argv[])
                             dynamic_geometry_changed = false;
                             wolf_audio_world_snapshot_capture(&world, &audio_world_before);
                             if (!refresh_status_bar(renderer, &status_bar, &world.player)) {
-                                fprintf(stderr, "Could not refresh the status bar after player death.\\n");
+                                fprintf(stderr, "Could not refresh the status bar after player death.\n");
                                 running = 0;
                             }
                         }
@@ -1025,7 +1025,7 @@ int main(int argc, char *argv[])
                                 actors, actor_count, &world,
                                 camera.position[0], camera.position[2],
                                 camera.yaw_radians, attacking_weapon, &enemy_events)) {
-                            fprintf(stderr, "Could not resolve player gun attack against enemies.\\n");
+                            fprintf(stderr, "Could not resolve player gun attack against enemies.\n");
                             running = 0;
                         } else if (audio_available) {
                             play_enemy_audio_events(&audio, &enemy_events);
@@ -1040,7 +1040,7 @@ int main(int argc, char *argv[])
                                 actors, actor_count, &world,
                                 camera.position[0], camera.position[2],
                                 camera.yaw_radians, WOLF_WEAPON_KNIFE, &enemy_events)) {
-                            fprintf(stderr, "Could not resolve player knife attack against enemies.\\n");
+                            fprintf(stderr, "Could not resolve player knife attack against enemies.\n");
                             running = 0;
                         } else if (audio_available) {
                             play_enemy_audio_events(&audio, &enemy_events);
