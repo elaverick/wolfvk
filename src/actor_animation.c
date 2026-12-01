@@ -216,6 +216,11 @@ bool wolf_actor_collection_create(
             return false;
         }
         created[created_count].ai_action_state_id = WOLF_ACTOR_STATE_NONE;
+        /* SpawnStand flags an enemy standing on AMBUSHTILE; patrols are never ambushers. */
+        created[created_count].ambush = initial_state == 0u &&
+            level->source_wall_tiles[
+                (size_t)object->tile_y * WOLF_LEVEL_PLANE_WIDTH + object->tile_x] ==
+                WOLF_LEVEL_AMBUSH_TILE;
         created[created_count].ai_random_state =
             0x9e3779b9u ^ (created_count + 1u) * 0x85ebca6bu;
         if (created[created_count].ai_random_state == 0u) {

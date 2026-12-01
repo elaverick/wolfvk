@@ -168,6 +168,61 @@ void test_guard_chase_uses_player_direction_and_moves_at_alert_speed(void)
     wolf_actor_collection_destroy(actors);
 }
 
+/* Put a freshly spawned guard straight into its chase loop, standing still at its tile centre. */
+static void enter_guard_chase(WolfActor *guard)
+{
+    TEST_ASSERT_TRUE(wolf_actor_collection_set_state(guard, WOLF_GUARD_STATE_CHASE_FIRST));
+    guard->attack_mode = true;
+    guard->movement_direction = WOLF_ACTOR_DIRECTION_NONE;
+    guard->movement_enabled = false;
+}
+
+/* T_Chase: an adjacent player at the end of a step is point-blank (chance 300), so the guard attacks at once. */
+void test_chasing_guard_attacks_an_adjacent_player_on_the_next_tic(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+
+    TEST_ASSERT_TRUE(create_guard_world(&world, &actors, &actor_count, 110u));
+    enter_guard_chase(&actors[0]);
+    TEST_ASSERT_TRUE(wolf_enemy_ai_update_tic(
+        actors, actor_count, &world, tile_centre(3u, 8u), tile_centre(4u, 8u),
+        1.57079632679f, WOLF_DIFFICULTY_HARD, false, false, NULL));
+    TEST_ASSERT_EQUAL_UINT16(WOLF_GUARD_STATE_SHOOT_FIRST, actors[0].state_id);
+
+    wolf_actor_collection_destroy(actors);
+}
+
+/*
+ * At two tiles the original per-tic chance is (1 << 4) / 2 = 8 in 256. Over
+ * 2800 tics that is about 87 attacks; rolling only every eighth tic would give
+ * about 11.
+ */
+void test_chasing_guard_rolls_for_an_attack_on_every_tic(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+    uint32_t attacks = 0u;
+
+    TEST_ASSERT_TRUE(create_guard_world(&world, &actors, &actor_count, 110u));
+    enter_guard_chase(&actors[0]);
+    for (uint32_t tic = 0u; tic < 2800u; ++tic) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_update_tic(
+            actors, actor_count, &world, tile_centre(2u, 8u), tile_centre(4u, 8u),
+            1.57079632679f, WOLF_DIFFICULTY_HARD, false, false, NULL));
+        if (actors[0].state_id == WOLF_GUARD_STATE_SHOOT_FIRST) {
+            ++attacks;
+            enter_guard_chase(&actors[0]);
+        }
+    }
+    TEST_ASSERT_TRUE(attacks > 55u);
+    TEST_ASSERT_TRUE(attacks < 125u);
+
+    wolf_actor_collection_destroy(actors);
+}
+
 void test_guard_shooting_state_damages_player_and_emits_fire_event(void)
 {
     WolfWorldState world = {0};
@@ -218,6 +273,269 @@ void test_lethal_enemy_attack_reports_the_killer_position(void)
     TEST_ASSERT_FLOAT_WITHIN(0.001f, actors[0].position_z, events.killer_position_z);
 
     wolf_actor_collection_destroy(actors);
+}
+
+/* A 16-tile-wide open corridor with one standing guard, for long-range combat checks. */
+static bool create_long_range_guard_world(
+    WolfWorldState *world,
+    WolfActor **actors,
+    uint32_t *actor_count,
+    uint16_t guard_tile_x,
+    uint16_t guard_tile_y)
+{
+    WolfLevel level = {0};
+
+    level.width = 16u;
+    level.height = 16u;
+    level.object_tiles[(size_t)guard_tile_y * WOLF_LEVEL_PLANE_WIDTH + guard_tile_x] = 108u;
+    if (!wolf_world_state_init(world, &level, 0u)) {
+        return false;
+    }
+    return wolf_actor_collection_create(
+        &world->level, WOLF_DIFFICULTY_HARD, actors, actor_count);
+}
+
+/* Fire up to 40 pistol shots east and report whether any of them damaged the guard. */
+static bool pistol_volley_damages_guard(float player_x, float player_z)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+    bool damaged;
+
+    TEST_ASSERT_TRUE(create_long_range_guard_world(&world, &actors, &actor_count, 12u, 8u));
+    TEST_ASSERT_EQUAL_UINT32(1u, actor_count);
+    for (uint32_t shot = 0u; shot < 40u; ++shot) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_player_attack(
+            actors, actor_count, &world, player_x, player_z,
+            1.57079632679f, WOLF_WEAPON_PISTOL, NULL));
+    }
+    damaged = actors[0].health < 25 || !actors[0].shootable;
+    wolf_actor_collection_destroy(actors);
+    return damaged;
+}
+
+/*
+ * shootdelta is a tenth of the view width, so the hit window is an angle: at
+ * nine tiles a guard 0.6 tiles off the centre line is still hit, while one
+ * 2 tiles off is not.
+ */
+void test_player_gun_aim_window_widens_with_distance_like_the_original(void)
+{
+    float player_x = tile_centre(3u, 16u);
+
+    TEST_ASSERT_TRUE(pistol_volley_damages_guard(
+        player_x, tile_centre(8u, 16u) + 0.6f * WOLF_WORLD_TILE_SIZE));
+    TEST_ASSERT_FALSE(pistol_volley_damages_guard(
+        player_x, tile_centre(8u, 16u) + 2.0f * WOLF_WORLD_TILE_SIZE));
+}
+
+/* KnifeAttack takes the closest on-screen target and misses if it is beyond 0x18000. */
+void test_player_knife_reaches_only_the_original_distance(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+
+    TEST_ASSERT_TRUE(create_long_range_guard_world(&world, &actors, &actor_count, 12u, 8u));
+    for (uint32_t attack = 0u; attack < 40u; ++attack) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_player_attack(
+            actors, actor_count, &world, tile_centre(10u, 16u), tile_centre(8u, 16u),
+            1.57079632679f, WOLF_WEAPON_KNIFE, NULL));
+    }
+    TEST_ASSERT_EQUAL_INT32(25, actors[0].health);
+
+    for (uint32_t attack = 0u; attack < 40u && actors[0].health == 25; ++attack) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_player_attack(
+            actors, actor_count, &world, tile_centre(11u, 16u), tile_centre(8u, 16u),
+            1.57079632679f, WOLF_WEAPON_KNIFE, NULL));
+    }
+    TEST_ASSERT_TRUE(actors[0].health < 25);
+
+    wolf_actor_collection_destroy(actors);
+}
+
+/* DamageActor sets madenoise, so even a silent knife makes noise when it lands. */
+void test_damaging_hit_reports_player_noise(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+    WolfEnemyAIEvents events = {0};
+
+    TEST_ASSERT_TRUE(create_long_range_guard_world(&world, &actors, &actor_count, 12u, 8u));
+    for (uint32_t attack = 0u; attack < 40u && actors[0].health == 25; ++attack) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_player_attack(
+            actors, actor_count, &world, tile_centre(11u, 16u), tile_centre(8u, 16u),
+            1.57079632679f, WOLF_WEAPON_KNIFE, &events));
+    }
+    TEST_ASSERT_TRUE(actors[0].health < 25);
+    TEST_ASSERT_TRUE(events.player_made_noise);
+
+    wolf_actor_collection_destroy(actors);
+}
+
+/*
+ * Two rooms split by a wall at x = 7 with one vertical door at (7, 8): area
+ * code 107 to the west and 108 to the east. One standing guard faces east in
+ * the far corner of the east room, out of sight of a player in the west room.
+ */
+static bool create_two_room_world(
+    WolfWorldState *world,
+    WolfActor **actors,
+    uint32_t *actor_count,
+    bool guard_is_ambusher)
+{
+    WolfLevel level = {0};
+
+    level.width = 16u;
+    level.height = 16u;
+    for (uint16_t y = 0u; y < 16u; ++y) {
+        for (uint16_t x = 0u; x < 16u; ++x) {
+            size_t index = (size_t)y * WOLF_LEVEL_PLANE_WIDTH + x;
+
+            if (x == 7u) {
+                level.wall_tiles[index] = y == 8u ? 90u : 1u;
+                level.source_wall_tiles[index] = level.wall_tiles[index];
+            } else {
+                level.source_wall_tiles[index] = x < 7u ? 107u : 108u;
+            }
+        }
+    }
+    level.object_tiles[2u * WOLF_LEVEL_PLANE_WIDTH + 12u] = 108u;
+    if (guard_is_ambusher) {
+        level.source_wall_tiles[2u * WOLF_LEVEL_PLANE_WIDTH + 12u] = WOLF_LEVEL_AMBUSH_TILE;
+    }
+    if (!wolf_world_state_init(world, &level, 98u)) {
+        return false;
+    }
+    return wolf_actor_collection_create(
+        &world->level, WOLF_DIFFICULTY_HARD, actors, actor_count);
+}
+
+/* Run the door until it reaches the requested resting state. */
+static void run_door_until(WolfWorldState *world, WolfDoorAction action, float player_x, float player_z)
+{
+    for (uint32_t frame = 0u; frame < 100u && world->doors[0].action != action; ++frame) {
+        TEST_ASSERT_TRUE(wolf_world_state_update(world, 0.1f, player_x, player_z, NULL));
+    }
+    TEST_ASSERT_EQUAL_INT(action, world->doors[0].action);
+}
+
+/* Fire one noisy tic followed by quiet ones, long enough for any reaction delay to run out. */
+static void make_noise_and_wait(WolfActor *actors, uint32_t actor_count, WolfWorldState *world)
+{
+    for (uint32_t tic = 0u; tic < 80u; ++tic) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_update_tic(
+            actors, actor_count, world, tile_centre(3u, 16u), tile_centre(8u, 16u),
+            1.57079632679f, WOLF_DIFFICULTY_HARD, false, tic == 0u, NULL));
+    }
+}
+
+/*
+ * SightPlayer: gunfire alerts every enemy in an area joined to the player's,
+ * seen or not, and nothing beyond a closed door. Doors join areas as they
+ * start to open and part them once fully shut.
+ */
+void test_noise_alerts_enemies_only_in_areas_joined_by_open_doors(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+    const float player_x = tile_centre(3u, 16u);
+    const float player_z = tile_centre(8u, 16u);
+
+    TEST_ASSERT_TRUE(create_two_room_world(&world, &actors, &actor_count, false));
+    TEST_ASSERT_EQUAL_UINT32(1u, actor_count);
+    TEST_ASSERT_FALSE(actors[0].ambush);
+
+    make_noise_and_wait(actors, actor_count, &world);
+    TEST_ASSERT_FALSE(wolf_world_state_tile_area_joined_to_player(&world, 12u, 2u));
+    TEST_ASSERT_FALSE(actors[0].attack_mode);
+
+    world.doors[0].action = WOLF_DOOR_OPENING;
+    TEST_ASSERT_TRUE(wolf_world_state_update(&world, 1.0f / 70.0f, player_x, player_z, NULL));
+    TEST_ASSERT_TRUE(wolf_world_state_tile_area_joined_to_player(&world, 12u, 2u));
+    run_door_until(&world, WOLF_DOOR_OPEN, player_x, player_z);
+    run_door_until(&world, WOLF_DOOR_CLOSED, player_x, player_z);
+    TEST_ASSERT_FALSE(wolf_world_state_tile_area_joined_to_player(&world, 12u, 2u));
+
+    world.doors[0].action = WOLF_DOOR_OPENING;
+    run_door_until(&world, WOLF_DOOR_OPEN, player_x, player_z);
+    make_noise_and_wait(actors, actor_count, &world);
+    TEST_ASSERT_TRUE(actors[0].attack_mode);
+
+    wolf_actor_collection_destroy(actors);
+}
+
+/* FL_AMBUSH: a guard standing on AMBUSHTILE ignores noise until it sees the player. */
+void test_ambush_guard_ignores_noise_until_it_sees_the_player(void)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+
+    TEST_ASSERT_TRUE(create_two_room_world(&world, &actors, &actor_count, true));
+    TEST_ASSERT_EQUAL_UINT32(1u, actor_count);
+    TEST_ASSERT_TRUE(actors[0].ambush);
+    /* SetupGameLevel gives the ambush tile its neighbours' area. */
+    TEST_ASSERT_EQUAL_UINT8(1u, world.area_at[2u * WOLF_LEVEL_PLANE_WIDTH + 12u]);
+
+    world.doors[0].action = WOLF_DOOR_OPENING;
+    run_door_until(&world, WOLF_DOOR_OPEN, tile_centre(3u, 16u), tile_centre(8u, 16u));
+    make_noise_and_wait(actors, actor_count, &world);
+    TEST_ASSERT_FALSE(actors[0].attack_mode);
+    TEST_ASSERT_TRUE(actors[0].ambush);
+
+    for (uint32_t tic = 0u; tic < 80u && !actors[0].attack_mode; ++tic) {
+        TEST_ASSERT_TRUE(wolf_enemy_ai_update_tic(
+            actors, actor_count, &world, tile_centre(14u, 16u), tile_centre(2u, 16u),
+            -1.57079632679f, WOLF_DIFFICULTY_HARD, false, false, NULL));
+    }
+    TEST_ASSERT_TRUE(actors[0].attack_mode);
+    TEST_ASSERT_FALSE(actors[0].ambush);
+
+    wolf_actor_collection_destroy(actors);
+}
+
+/* Count how often a guard's shot action hits a running player standing ten tiles west of it. */
+static uint32_t guard_hits_on_running_player(float player_yaw)
+{
+    WolfWorldState world = {0};
+    WolfActor *actors = NULL;
+    uint32_t actor_count = 0u;
+    uint32_t hits = 0u;
+
+    TEST_ASSERT_TRUE(create_long_range_guard_world(&world, &actors, &actor_count, 13u, 8u));
+    actors[0].attack_mode = true;
+    for (uint32_t shot = 0u; shot < 400u; ++shot) {
+        int32_t health_before;
+
+        world.player.health = WOLF_PLAYER_MAX_HEALTH;
+        health_before = world.player.health;
+        TEST_ASSERT_TRUE(wolf_actor_collection_set_state(
+            &actors[0], (uint16_t)(WOLF_GUARD_STATE_SHOOT_FIRST + 1u)));
+        actors[0].ai_action_state_id = WOLF_ACTOR_STATE_NONE;
+        TEST_ASSERT_TRUE(wolf_enemy_ai_update_tic(
+            actors, actor_count, &world, tile_centre(3u, 16u), tile_centre(8u, 16u),
+            player_yaw, WOLF_DIFFICULTY_HARD, true, false, NULL));
+        if (world.player.health < health_before) {
+            ++hits;
+        }
+    }
+    wolf_actor_collection_destroy(actors);
+    return hits;
+}
+
+/*
+ * T_Shoot gives a running player hitchance 160 - dist * 16 when the attacker
+ * is on screen (FL_VISABLE) and 160 - dist * 8 otherwise. At ten tiles that
+ * is no chance while facing the guard and 80 in 256 with it behind.
+ */
+void test_enemy_hit_chance_depends_on_the_guard_being_on_screen(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(0u, guard_hits_on_running_player(1.57079632679f));
+    TEST_ASSERT_TRUE(guard_hits_on_running_player(-1.57079632679f) > 40u);
 }
 
 void test_player_gunfire_damages_guard_and_death_awards_score_and_drops_clip(void)
@@ -943,7 +1261,6 @@ static bool simulate_mixed_enemy_encounter(
         actors[index].attack_mode = true;
         actors[index].movement_direction = WOLF_ACTOR_DIRECTION_NONE;
         actors[index].movement_enabled = false;
-        actors[index].ai_attack_cooldown = 0u;
     }
 
     wolf_simulation_clock_reset(&clock);

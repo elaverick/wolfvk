@@ -17,6 +17,11 @@
 #define WOLF_WORLD_DOOR_OPEN_TICKS 300.0f
 #define WOLF_WORLD_PUSHWALL_TILE_TICKS 128.0f
 
+/* NUMAREAS: the original number of distinct floor area codes (107..143). */
+#define WOLF_WORLD_AREA_COUNT 37u
+/* A tile with no area code, such as a wall or a hand-built test map's floor. */
+#define WOLF_WORLD_NO_AREA UINT8_MAX
+
 typedef enum WolfDoorAction {
     WOLF_DOOR_CLOSED = 0,
     WOLF_DOOR_OPENING,
@@ -25,6 +30,8 @@ typedef enum WolfDoorAction {
 } WolfDoorAction;
 
 typedef struct WolfDoor {
+    /* Set while DoorOpening has joined the two rooms either side of the door. */
+    bool areas_connected;
     uint8_t tile_x;
     uint8_t tile_y;
     bool vertical;
@@ -56,6 +63,15 @@ typedef struct WolfWorldState {
     bool has_secret_walls;
     WolfPushWall pushwall;
     uint32_t geometry_revision;
+    /*
+     * Original rooms (WL_ACT1.C areaconnect/areabyplayer). Each floor tile
+     * belongs to one of NUMAREAS areas; open doors join areas, and enemies
+     * only notice the player from an area joined to the player's.
+     */
+    uint8_t area_at[WOLF_LEVEL_PLANE_WORDS];
+    uint8_t area_connections[WOLF_WORLD_AREA_COUNT][WOLF_WORLD_AREA_COUNT];
+    bool area_by_player[WOLF_WORLD_AREA_COUNT];
+    uint8_t player_area;
 } WolfWorldState;
 
 /* Copy a decoded WL6 level and initialise its original door and secret-wall markers. */
@@ -92,6 +108,34 @@ bool wolf_world_state_position_overlaps_solid(
     float player_world_x,
     float player_world_z,
     float player_radius_tiles);
+
+/*
+ * The original actorat test for the player: walls, doors that are not fully
+ * open, a moving pushwall's two cells, blocking static objects and anything
+ * outside the map are solid.
+ */
+bool wolf_world_state_tile_blocks_player(
+    const WolfWorldState *world,
+    int tile_x,
+    int tile_y);
+
+/*
+ * Record the player's current area, as Thrust did, and rebuild the set of
+ * areas joined to it (ConnectAreas).
+ */
+void wolf_world_state_update_player_area(
+    WolfWorldState *world,
+    float player_world_x,
+    float player_world_z);
+
+/*
+ * areabyplayer for the area of one tile. Maps without area codes (hand-built
+ * test maps) treat every tile as joined, so hearing falls back to sight.
+ */
+bool wolf_world_state_tile_area_joined_to_player(
+    const WolfWorldState *world,
+    uint16_t tile_x,
+    uint16_t tile_y);
 
 /* Enemy actors may open ordinary doors and wait until the panel is fully open. */
 bool wolf_world_state_actor_request_door_open(

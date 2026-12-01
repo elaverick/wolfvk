@@ -539,6 +539,7 @@ int main(int argc, char *argv[])
     int running = 1;
     bool use_was_down = false;
     bool player_noise_pending = false;
+    int32_t player_thrust_per_tic = 0;
     bool window_focused = true;
     bool weapon_assets_uploaded = false;
     float drawable_aspect_ratio = 16.0f / 9.0f;
@@ -792,7 +793,9 @@ int main(int argc, char *argv[])
                 (!wolf_world_state_update(
                     &world, delta_seconds, camera.position[0], camera.position[2],
                     &dynamic_geometry_changed) ||
-                 !wolf_player_update(&camera, input, &world, delta_seconds))) {
+                 !wolf_player_update_with_actors(
+                     &camera, input, &world, actors, actor_count, delta_seconds,
+                     &player_thrust_per_tic))) {
                 fprintf(stderr, "Player, door or pushwall update failed.\n");
                 running = 0;
             }
@@ -810,11 +813,8 @@ int main(int argc, char *argv[])
                 for (uint32_t tic = 0u; tic < actor_tics && running &&
                      player_death.phase == WOLF_PLAYER_DEATH_ACTIVE; ++tic) {
                     WolfEnemyAIEvents enemy_events;
-                    bool player_is_moving =
-                        wolf_input_key_down(input, SDL_SCANCODE_W) ||
-                        wolf_input_key_down(input, SDL_SCANCODE_A) ||
-                        wolf_input_key_down(input, SDL_SCANCODE_S) ||
-                        wolf_input_key_down(input, SDL_SCANCODE_D);
+                    /* T_Shoot: only thrust at or above RUNSPEED makes the player harder to hit. */
+                    bool player_is_running = player_thrust_per_tic >= WOLF_PLAYER_RUN_SPEED;
                     bool made_noise = player_noise_pending;
 
                     player_noise_pending = false;
@@ -822,7 +822,7 @@ int main(int argc, char *argv[])
                             actors, actor_count, &world,
                             camera.position[0], camera.position[2],
                             camera.yaw_radians, options.difficulty,
-                            player_is_moving, made_noise, &enemy_events) ||
+                            player_is_running, made_noise, &enemy_events) ||
                         !wolf_actor_movement_update_tic(
                             actors, actor_count, &world,
                             camera.position[0], camera.position[2]) ||
@@ -1042,8 +1042,14 @@ int main(int argc, char *argv[])
                                 camera.yaw_radians, WOLF_WEAPON_KNIFE, &enemy_events)) {
                             fprintf(stderr, "Could not resolve player knife attack against enemies.\n");
                             running = 0;
-                        } else if (audio_available) {
-                            play_enemy_audio_events(&audio, &enemy_events);
+                        } else {
+                            /* The knife is silent, but a hit that lands still makes noise. */
+                            if (enemy_events.player_made_noise) {
+                                player_noise_pending = true;
+                            }
+                            if (audio_available) {
+                                play_enemy_audio_events(&audio, &enemy_events);
+                            }
                         }
                     }
                 }

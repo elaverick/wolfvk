@@ -450,6 +450,8 @@ bool wolf_level_load(
         }
 
         if (plane_index == 0u) {
+            memcpy(decoded_level.source_wall_tiles, destination,
+                sizeof(decoded_level.source_wall_tiles));
             /*
              * Match SetupGameLevel: area markers (107+) are floor, and
              * AMBUSHTILE (106) is a temporary marker removed after

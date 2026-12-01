@@ -152,11 +152,15 @@ struct WolfActor {
     uint16_t movement_door_tile_y;
     /* Shared perception, combat and animation state for supported humanoid enemy families. */
     bool attack_mode;
+    /*
+     * FL_AMBUSH: a standing enemy placed on AMBUSHTILE ignores noise and
+     * reacts only once it sees the player.
+     */
+    bool ambush;
     bool ai_action_fired;
     bool ai_first_attack;
     bool ai_score_awarded;
     uint16_t ai_reaction_tics;
-    uint16_t ai_attack_cooldown;
     uint32_t ai_random_state;
     /* Identifies the current state's one-shot AI action (SS bursts fire four times; mutants fire twice). */
     uint16_t ai_action_state_id;

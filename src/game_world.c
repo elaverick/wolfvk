@@ -52,6 +52,131 @@ static int door_index_at(const WolfWorldState *world, int tile_x, int tile_y)
     return door_index == UINT8_MAX ? -1 : (int)door_index;
 }
 
+/* The area of a tile, or WOLF_WORLD_NO_AREA outside the map or off the floor. */
+static uint8_t area_of_tile(const WolfWorldState *world, int tile_x, int tile_y)
+{
+    if (tile_x < 0 || tile_y < 0 ||
+        tile_x >= world->level.width || tile_y >= world->level.height) {
+        return WOLF_WORLD_NO_AREA;
+    }
+    return world->area_at[tile_index((uint16_t)tile_x, (uint16_t)tile_y)];
+}
+
+/* RecursiveConnect: mark every area reachable from one already joined to the player. */
+static void connect_areas_from(WolfWorldState *world, uint8_t area)
+{
+    for (uint8_t other = 0u; other < WOLF_WORLD_AREA_COUNT; ++other) {
+        if (world->area_connections[area][other] != 0u && !world->area_by_player[other]) {
+            world->area_by_player[other] = true;
+            connect_areas_from(world, other);
+        }
+    }
+}
+
+/* ConnectAreas: rebuild areabyplayer from the player's area and the open doors. */
+static void connect_areas(WolfWorldState *world)
+{
+    memset(world->area_by_player, 0, sizeof(world->area_by_player));
+    if (world->player_area >= WOLF_WORLD_AREA_COUNT) {
+        return;
+    }
+    world->area_by_player[world->player_area] = true;
+    connect_areas_from(world, world->player_area);
+}
+
+/* The two areas a door joins: east and west of a vertical door, north and south of a horizontal one. */
+static void door_side_areas(
+    const WolfWorldState *world,
+    const WolfDoor *door,
+    uint8_t *first_area,
+    uint8_t *second_area)
+{
+    if (door->vertical) {
+        *first_area = area_of_tile(world, door->tile_x + 1, door->tile_y);
+        *second_area = area_of_tile(world, door->tile_x - 1, door->tile_y);
+    } else {
+        *first_area = area_of_tile(world, door->tile_x, door->tile_y - 1);
+        *second_area = area_of_tile(world, door->tile_x, door->tile_y + 1);
+    }
+}
+
+/* DoorOpening joins the door's two areas as it starts to open; DoorClosing parts them once shut. */
+static void set_door_areas_connected(WolfWorldState *world, WolfDoor *door, bool connected)
+{
+    uint8_t first_area;
+    uint8_t second_area;
+
+    if (door->areas_connected == connected) {
+        return;
+    }
+    door->areas_connected = connected;
+    door_side_areas(world, door, &first_area, &second_area);
+    if (first_area >= WOLF_WORLD_AREA_COUNT || second_area >= WOLF_WORLD_AREA_COUNT) {
+        return;
+    }
+    if (connected) {
+        ++world->area_connections[first_area][second_area];
+        ++world->area_connections[second_area][first_area];
+    } else {
+        --world->area_connections[first_area][second_area];
+        --world->area_connections[second_area][first_area];
+    }
+    connect_areas(world);
+}
+
+/*
+ * Give every tile its original area. Floor codes 107..143 name areas
+ * directly. SpawnDoor gives a door its west (vertical) or north (horizontal)
+ * neighbour's area. SetupGameLevel then gives each AMBUSHTILE the area of a
+ * neighbour, checking east, north, south and west in turn with the last
+ * match winning, and working through the map in reading order.
+ */
+static void initialise_areas(WolfWorldState *world)
+{
+    static const int ambush_neighbour_offsets[4][2] = {{1, 0}, {0, -1}, {0, 1}, {-1, 0}};
+    const WolfLevel *level = &world->level;
+
+    memset(world->area_at, WOLF_WORLD_NO_AREA, sizeof(world->area_at));
+    for (uint16_t y = 0u; y < level->height; ++y) {
+        for (uint16_t x = 0u; x < level->width; ++x) {
+            uint16_t code = level->source_wall_tiles[tile_index(x, y)];
+
+            if (code >= WOLF_LEVEL_AREA_TILE_FIRST &&
+                code < WOLF_LEVEL_AREA_TILE_FIRST + WOLF_WORLD_AREA_COUNT) {
+                world->area_at[tile_index(x, y)] =
+                    (uint8_t)(code - WOLF_LEVEL_AREA_TILE_FIRST);
+            }
+        }
+    }
+    for (uint16_t index = 0u; index < world->door_count; ++index) {
+        const WolfDoor *door = &world->doors[index];
+
+        world->area_at[tile_index(door->tile_x, door->tile_y)] = door->vertical
+            ? area_of_tile(world, door->tile_x - 1, door->tile_y)
+            : area_of_tile(world, door->tile_x, door->tile_y - 1);
+    }
+    for (uint16_t y = 0u; y < level->height; ++y) {
+        for (uint16_t x = 0u; x < level->width; ++x) {
+            uint8_t area = WOLF_WORLD_NO_AREA;
+
+            if (level->source_wall_tiles[tile_index(x, y)] != WOLF_LEVEL_AMBUSH_TILE) {
+                continue;
+            }
+            for (size_t neighbour = 0u; neighbour < 4u; ++neighbour) {
+                uint8_t neighbour_area = area_of_tile(
+                    world, (int)x + ambush_neighbour_offsets[neighbour][0],
+                    (int)y + ambush_neighbour_offsets[neighbour][1]);
+
+                if (neighbour_area != WOLF_WORLD_NO_AREA) {
+                    area = neighbour_area;
+                }
+            }
+            world->area_at[tile_index(x, y)] = area;
+        }
+    }
+    world->player_area = WOLF_WORLD_NO_AREA;
+}
+
 /* Match the original map values: even IDs are vertical, odd IDs horizontal. */
 static void decode_door_tile(uint16_t tile, bool *vertical, uint8_t *lock_type)
 {
@@ -211,6 +336,7 @@ bool wolf_world_state_init(
         }
     }
 
+    initialise_areas(world);
     return true;
 }
 
@@ -413,7 +539,7 @@ bool wolf_world_state_use(
 
 /* Advance one door using the original tics<<10 motion and 300-tic open interval. */
 static bool update_door(
-    const WolfWorldState *world,
+    WolfWorldState *world,
     WolfDoor *door,
     float delta_seconds,
     float player_world_x,
@@ -434,6 +560,7 @@ static bool update_door(
         break;
 
     case WOLF_DOOR_OPENING:
+        set_door_areas_connected(world, door, true);
         if (movement >= (float)(WOLF_WORLD_DOOR_OPEN_POSITION - door->position)) {
             door->position = WOLF_WORLD_DOOR_OPEN_POSITION;
             door->open_ticks = 0.0f;
@@ -454,6 +581,7 @@ static bool update_door(
             door->position = 0u;
             door->action = WOLF_DOOR_CLOSED;
             door->open_ticks = 0.0f;
+            set_door_areas_connected(world, door, false);
         } else {
             door->position -= (uint32_t)movement;
         }
@@ -482,6 +610,20 @@ static bool update_pushwall(WolfWorldState *world, float delta_seconds)
 
     updated_ticks = pushwall->elapsed_ticks +
         delta_seconds * WOLF_WORLD_DOOR_TICKS_PER_SECOND;
+
+    /* MovePWalls gives each tile the wall leaves behind the player's area. */
+    if (pushwall->elapsed_ticks < WOLF_WORLD_PUSHWALL_TILE_TICKS &&
+        updated_ticks >= WOLF_WORLD_PUSHWALL_TILE_TICKS) {
+        world->area_at[tile_index(pushwall->source_x, pushwall->source_y)] =
+            world->player_area;
+    }
+    if (pushwall->elapsed_ticks < 2.0f * WOLF_WORLD_PUSHWALL_TILE_TICKS &&
+        updated_ticks >= 2.0f * WOLF_WORLD_PUSHWALL_TILE_TICKS) {
+        world->area_at[tile_index(
+            (uint16_t)(pushwall->source_x + pushwall->direction_x),
+            (uint16_t)(pushwall->source_y + pushwall->direction_y))] =
+            world->player_area;
+    }
 
     if (updated_ticks >= WOLF_WORLD_PUSHWALL_TILE_TICKS &&
         !pushwall->second_tile_available) {
@@ -545,6 +687,8 @@ bool wolf_world_state_update(
     if (delta_seconds > 0.10f) {
         delta_seconds = 0.10f;
     }
+
+    wolf_world_state_update_player_area(world, player_world_x, player_world_z);
 
     for (uint16_t index = 0u; index < world->door_count; ++index) {
         changed = update_door(
@@ -613,6 +757,62 @@ bool wolf_world_state_position_overlaps_solid(
     }
 
     return false;
+}
+
+bool wolf_world_state_tile_blocks_player(
+    const WolfWorldState *world,
+    int tile_x,
+    int tile_y)
+{
+    if (world == NULL || tile_x < 0 || tile_y < 0 ||
+        tile_x >= world->level.width || tile_y >= world->level.height) {
+        return true;
+    }
+    return map_cell_is_solid(world, tile_x, tile_y) ||
+        pushwall_occupies_cell(world, tile_x, tile_y) ||
+        wolf_level_object_marker_blocks_player(
+            world->level.object_tiles[tile_index((uint16_t)tile_x, (uint16_t)tile_y)]);
+}
+
+void wolf_world_state_update_player_area(
+    WolfWorldState *world,
+    float player_world_x,
+    float player_world_z)
+{
+    float map_x;
+    float map_y;
+    uint8_t area;
+
+    if (world == NULL || !isfinite(player_world_x) || !isfinite(player_world_z)) {
+        return;
+    }
+    map_x = map_coordinate(player_world_x, world->level.width);
+    map_y = map_coordinate(player_world_z, world->level.height);
+    area = map_x >= 0.0f && map_y >= 0.0f
+        ? area_of_tile(world, (int)map_x, (int)map_y)
+        : WOLF_WORLD_NO_AREA;
+    /* Keep the last known area while crossing a tile that has none. */
+    if (area != WOLF_WORLD_NO_AREA) {
+        world->player_area = area;
+    }
+    connect_areas(world);
+}
+
+bool wolf_world_state_tile_area_joined_to_player(
+    const WolfWorldState *world,
+    uint16_t tile_x,
+    uint16_t tile_y)
+{
+    uint8_t area;
+
+    if (world == NULL) {
+        return false;
+    }
+    area = area_of_tile(world, tile_x, tile_y);
+    if (area == WOLF_WORLD_NO_AREA || world->player_area == WOLF_WORLD_NO_AREA) {
+        return true;
+    }
+    return world->area_by_player[area];
 }
 
 /* Open a door for an enemy using the same animated door state as player interaction. */

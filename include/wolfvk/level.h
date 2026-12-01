@@ -21,6 +21,12 @@ typedef struct WolfLevel {
     uint16_t height;
     char name[17];
     uint16_t wall_tiles[WOLF_LEVEL_PLANE_WORDS];
+    /*
+     * Plane 0 exactly as stored in GAMEMAPS, before area codes and
+     * AMBUSHTILE are cleared from wall_tiles. Area codes (107+) group floor
+     * tiles into rooms for enemy hearing, and AMBUSHTILE marks deaf enemies.
+     */
+    uint16_t source_wall_tiles[WOLF_LEVEL_PLANE_WORDS];
     /* Original plane 1 is the info plane (player starts, actors, statics and pushwall markers). */
     uint16_t object_tiles[WOLF_LEVEL_PLANE_WORDS];
 } WolfLevel;

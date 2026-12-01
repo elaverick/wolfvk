@@ -18,6 +18,8 @@ typedef struct WolfEnemyAIEvents {
     uint32_t ss_shots;
     uint32_t mutant_shots;
     bool player_killed;
+    /* DamageActor sets madenoise: a hit alerts enemies in rooms joined to the player's. */
+    bool player_made_noise;
     float killer_position_x;
     float killer_position_z;
     uint32_t guard_deaths;
@@ -48,7 +50,12 @@ typedef struct WolfEnemyAIEvents {
     float mutant_death_source_z;
 } WolfEnemyAIEvents;
 
-/* Advance all four supported humanoid families by one original 70 Hz tic. */
+/*
+ * Advance all four supported humanoid families by one original 70 Hz tic.
+ * player_is_running is the original thrustspeed >= RUNSPEED test. A made
+ * noise (gunfire or a damaging hit) alerts enemies in areas connected to the
+ * player's, as madenoise did.
+ */
 bool wolf_enemy_ai_update_tic(
     WolfActor *actors,
     uint32_t actor_count,
@@ -57,7 +64,7 @@ bool wolf_enemy_ai_update_tic(
     float player_world_z,
     float player_yaw_radians,
     WolfDifficulty difficulty,
-    bool player_is_moving,
+    bool player_is_running,
     bool player_made_noise,
     WolfEnemyAIEvents *events);
 

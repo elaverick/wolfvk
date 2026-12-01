@@ -8,14 +8,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WOLF_ENEMY_TWO_PI 6.28318530717958647692f
 #define WOLF_ENEMY_BASE_PATROL_SPEED WOLF_ACTOR_PATROL_SPEED_WORLD_PER_TIC
 #define WOLF_ENEMY_ACTOR_RADIUS 0.20f
-#define WOLF_ENEMY_SHOT_RANGE_TILES 64.0f
-#define WOLF_ENEMY_GUN_AIM_RADIUS_TILES 0.16f
+/*
+ * Original view geometry (CalcProjection in WL_MAIN.C, TransformActor in
+ * WL_DRAW.C). The eye sits FOCALLENGTH (0x5700) behind the player's centre,
+ * sprites are pulled ACTORSIZE (0x4000) towards the viewer, and nothing
+ * nearer than MINDIST (0x5800) is drawn. The half view spans
+ * (VIEWGLOBAL / 2) / (FOCALLENGTH + MINDIST) = 0x8000 / 0xAF00 of lateral
+ * offset per unit of depth.
+ */
+#define WOLF_VIEW_FOCAL_LENGTH_TILES (22272.0f / 65536.0f)
+#define WOLF_VIEW_ACTOR_SIZE_TILES (16384.0f / 65536.0f)
+#define WOLF_VIEW_MIN_DISTANCE_TILES (22528.0f / 65536.0f)
+#define WOLF_VIEW_HALF_WIDTH_SLOPE (32768.0f / 44800.0f)
+/* A sprite is one tile wide, so it is on screen until its centre is half a tile past the edge. */
+#define WOLF_VIEW_SPRITE_HALF_WIDTH_TILES 0.5f
+/* GunAttack/KnifeAttack: a target must be within shootdelta = viewwidth / 10 of the centre column. */
+#define WOLF_VIEW_SHOT_SLOPE (WOLF_VIEW_HALF_WIDTH_SLOPE / 5.0f)
+/* KnifeAttack misses when the closest target's transx exceeds 0x18000. */
 #define WOLF_ENEMY_KNIFE_RANGE_TILES 1.5f
-#define WOLF_ENEMY_KNIFE_AIM_RADIUS_TILES 0.28f
 #define WOLF_ENEMY_SIGHT_CLOSE_TILES 1.5f
+/* T_Chase point-blank test: ob->distance < 0x4000, a quarter tile. */
+#define WOLF_ENEMY_POINT_BLANK_STEP_TILES 0.25f
 #define WOLF_ENEMY_MAX_TRACE_STEPS 8192u
 #define WOLF_LEVEL_STATIC_MACHINEGUN_MARKER 50u
 
@@ -238,6 +253,11 @@ static bool actor_can_see_player(
     float delta_x = player_x - actor->position_x;
     float delta_z = player_z - actor->position_z;
 
+    /* CheckSight does not trace a line into an area that is not joined to the player's. */
+    if (!wolf_world_state_tile_area_joined_to_player(world, actor->tile_x, actor->tile_y)) {
+        return false;
+    }
+
     /* CheckSight's close-range shortcut is an axis-aligned 1.5-tile box. */
     if (fabsf(delta_x) < WOLF_ENEMY_SIGHT_CLOSE_TILES * WOLF_WORLD_TILE_SIZE &&
         fabsf(delta_z) < WOLF_ENEMY_SIGHT_CLOSE_TILES * WOLF_WORLD_TILE_SIZE) {
@@ -263,6 +283,65 @@ static bool actor_can_see_player(
     }
     return has_line_of_sight(
         world, actor->position_x, actor->position_z, player_x, player_z);
+}
+
+/* An actor's position in the original view space, measured in tiles. */
+typedef struct WolfViewPosition {
+    /* transx: depth in front of the eye, less the ACTORSIZE fudge. */
+    float depth_tiles;
+    /* transy: offset to the side of the view centre line. */
+    float lateral_tiles;
+} WolfViewPosition;
+
+/* TransformActor: place the actor in the view that the original renderer drew it with. */
+static WolfViewPosition transform_actor_to_view(
+    const WolfActor *actor,
+    float player_x,
+    float player_z,
+    float player_yaw)
+{
+    float forward_x = sinf(player_yaw);
+    float forward_z = -cosf(player_yaw);
+    float eye_x = player_x - forward_x * WOLF_VIEW_FOCAL_LENGTH_TILES * WOLF_WORLD_TILE_SIZE;
+    float eye_z = player_z - forward_z * WOLF_VIEW_FOCAL_LENGTH_TILES * WOLF_WORLD_TILE_SIZE;
+    float relative_x = (actor->position_x - eye_x) / WOLF_WORLD_TILE_SIZE;
+    float relative_z = (actor->position_z - eye_z) / WOLF_WORLD_TILE_SIZE;
+    WolfViewPosition view;
+
+    view.depth_tiles = relative_x * forward_x + relative_z * forward_z -
+        WOLF_VIEW_ACTOR_SIZE_TILES;
+    /* The right-hand vector is the forward vector turned a quarter clockwise. */
+    view.lateral_tiles = relative_x * -forward_z + relative_z * forward_x;
+    return view;
+}
+
+/*
+ * Whether the original renderer would draw any part of the actor's sprite:
+ * it must be beyond the minimum draw distance and overlap the view width.
+ */
+static bool view_position_is_on_screen(WolfViewPosition view)
+{
+    return view.depth_tiles >= WOLF_VIEW_MIN_DISTANCE_TILES &&
+        fabsf(view.lateral_tiles) - WOLF_VIEW_SPRITE_HALF_WIDTH_TILES <
+            view.depth_tiles * WOLF_VIEW_HALF_WIDTH_SLOPE;
+}
+
+/*
+ * The original ob->distance: how far the actor still has to travel to the
+ * centre of the tile it is stepping into (tile_x/tile_y is that reserved
+ * destination). Diagonal steps advance both axes equally, so the larger
+ * axis remainder matches the original counter.
+ */
+static float remaining_step_distance_tiles(
+    const WolfActor *actor,
+    const WolfWorldState *world)
+{
+    float remaining_x = fabsf(
+        map_x(world, actor->position_x) - ((float)actor->tile_x + 0.5f));
+    float remaining_y = fabsf(
+        map_y(world, actor->position_z) - ((float)actor->tile_y + 0.5f));
+
+    return fmaxf(remaining_x, remaining_y);
 }
 
 static int chebyshev_tile_distance(
@@ -309,7 +388,6 @@ static void first_sighting(
     actor->movement_speed_world_per_tic =
         WOLF_ENEMY_BASE_PATROL_SPEED * profile.chase_speed_multiplier;
     actor->ai_reaction_tics = 0u;
-    actor->ai_attack_cooldown = 8u;
     actor->movement_in_progress = false;
     actor->movement_waiting_for_door = false;
     actor->ai_action_state_id = WOLF_ACTOR_STATE_NONE;
@@ -628,7 +706,7 @@ static int32_t enemy_attack_damage(
     WolfActor *actor,
     int distance,
     bool improved_accuracy,
-    bool player_is_moving,
+    bool player_is_running,
     bool player_can_see_enemy)
 {
     int hit_chance = 128;
@@ -638,7 +716,7 @@ static int32_t enemy_attack_damage(
     if (improved_accuracy) {
         distance = distance * 2 / 3;
     }
-    if (player_is_moving) {
+    if (player_is_running) {
         hit_chance = 160 - distance * (player_can_see_enemy ? 16 : 8);
     } else {
         hit_chance = 256 - distance * (player_can_see_enemy ? 16 : 8);
@@ -667,23 +745,26 @@ static void enemy_shoot_player(
     float player_z,
     float player_yaw,
     WolfDifficulty difficulty,
-    bool player_is_moving,
+    bool player_is_running,
     WolfEnemyAIEvents *events)
 {
-    float dx = actor->position_x - player_x;
-    float dz = actor->position_z - player_z;
-    float angle_to_enemy = atan2f(dx, -dz);
-    float angle_error = remainderf(angle_to_enemy - player_yaw, WOLF_ENEMY_TWO_PI);
-    bool player_can_see_enemy = fabsf(angle_error) < 0.65f;
+    /*
+     * FL_VISABLE: the actor was drawn on the player's screen. The line of
+     * sight is checked below, so being in the view is all that remains.
+     */
+    bool player_can_see_enemy = view_position_is_on_screen(
+        transform_actor_to_view(actor, player_x, player_z, player_yaw));
     int distance = chebyshev_tile_distance(actor, world, player_x, player_z);
     int32_t damage;
 
-    if (!has_line_of_sight(world, actor->position_x, actor->position_z, player_x, player_z)) {
+    /* T_Shoot: no shot lands from an area cut off from the player, or through a wall. */
+    if (!wolf_world_state_tile_area_joined_to_player(world, actor->tile_x, actor->tile_y) ||
+        !has_line_of_sight(world, actor->position_x, actor->position_z, player_x, player_z)) {
         return;
     }
     damage = enemy_attack_damage(
         actor, distance, profile->improved_accuracy,
-        player_is_moving, player_can_see_enemy);
+        player_is_running, player_can_see_enemy);
     if (difficulty == WOLF_DIFFICULTY_BABY) {
         damage >>= 2;
     }
@@ -809,6 +890,9 @@ static bool damage_enemy(
         damage <= 0 || !enemy_profile_for_family(actor->family, &profile)) {
         return false;
     }
+    if (events != NULL) {
+        events->player_made_noise = true;
+    }
 
     if (!actor->attack_mode) {
         damage *= 2;
@@ -884,12 +968,8 @@ bool wolf_enemy_ai_player_attack(
     WolfWeaponType weapon,
     WolfEnemyAIEvents *events)
 {
-    float forward_x;
-    float forward_z;
-    float best_distance = INFINITY;
+    float best_depth = INFINITY;
     WolfActor *target = NULL;
-    float max_range;
-    float aim_radius;
 
     if (events != NULL) {
         memset(events, 0, sizeof(*events));
@@ -901,32 +981,25 @@ bool wolf_enemy_ai_player_attack(
         return false;
     }
 
-    forward_x = sinf(player_yaw_radians);
-    forward_z = -cosf(player_yaw_radians);
-    max_range = weapon == WOLF_WEAPON_KNIFE
-        ? WOLF_ENEMY_KNIFE_RANGE_TILES * WOLF_WORLD_TILE_SIZE
-        : WOLF_ENEMY_SHOT_RANGE_TILES * WOLF_WORLD_TILE_SIZE;
-    aim_radius = (weapon == WOLF_WEAPON_KNIFE
-        ? WOLF_ENEMY_KNIFE_AIM_RADIUS_TILES
-        : WOLF_ENEMY_GUN_AIM_RADIUS_TILES) * WOLF_WORLD_TILE_SIZE;
-
+    /*
+     * GunAttack and KnifeAttack pick the nearest shootable actor that is drawn
+     * on screen (FL_VISABLE) and within shootdelta of the centre column. The
+     * window is a fixed fraction of the screen, so it widens with distance.
+     * Being drawn requires a clear view, which the line trace stands in for.
+     */
     for (uint32_t index = 0u; index < actor_count; ++index) {
         WolfActor *actor = &actors[index];
-        float relative_x;
-        float relative_z;
-        float along_ray;
-        float perpendicular;
+        WolfViewPosition view;
 
         if (!actor->active || !actor->shootable ||
             !enemy_profile_for_family(actor->family, &(WolfEnemyProfile){0})) {
             continue;
         }
-        relative_x = actor->position_x - player_world_x;
-        relative_z = actor->position_z - player_world_z;
-        along_ray = relative_x * forward_x + relative_z * forward_z;
-        perpendicular = fabsf(relative_x * forward_z - relative_z * forward_x);
-        if (along_ray <= 0.0f || along_ray > max_range ||
-            perpendicular > aim_radius || along_ray >= best_distance) {
+        view = transform_actor_to_view(
+            actor, player_world_x, player_world_z, player_yaw_radians);
+        if (!view_position_is_on_screen(view) ||
+            fabsf(view.lateral_tiles) >= view.depth_tiles * WOLF_VIEW_SHOT_SLOPE ||
+            view.depth_tiles >= best_depth) {
             continue;
         }
         if (!has_line_of_sight(
@@ -934,8 +1007,14 @@ bool wolf_enemy_ai_player_attack(
                 actor->position_x, actor->position_z)) {
             continue;
         }
-        best_distance = along_ray;
+        best_depth = view.depth_tiles;
         target = actor;
+    }
+
+    /* The knife only reaches the closest candidate if it is within 0x18000. */
+    if (target != NULL && weapon == WOLF_WEAPON_KNIFE &&
+        best_depth > WOLF_ENEMY_KNIFE_RANGE_TILES) {
+        target = NULL;
     }
 
     if (target == NULL) {
@@ -974,7 +1053,7 @@ bool wolf_enemy_ai_update_tic(
     float player_world_z,
     float player_yaw_radians,
     WolfDifficulty difficulty,
-    bool player_is_moving,
+    bool player_is_running,
     bool player_made_noise,
     WolfEnemyAIEvents *events)
 {
@@ -987,6 +1066,8 @@ bool wolf_enemy_ai_update_tic(
         difficulty < WOLF_DIFFICULTY_BABY || difficulty > WOLF_DIFFICULTY_HARD) {
         return false;
     }
+    /* Thrust keeps the player's area current; hearing and shots depend on it. */
+    wolf_world_state_update_player_area(world, player_world_x, player_world_z);
 
     for (uint32_t index = 0u; index < actor_count; ++index) {
         WolfActor *actor = &actors[index];
@@ -1008,11 +1089,28 @@ bool wolf_enemy_ai_update_tic(
                     /* A reaction timer expires only after the original random delay. */
                     first_sighting(actor, player_world_x, player_world_z, events);
                 }
-            } else if ((player_made_noise &&
-                has_line_of_sight(world, actor->position_x, actor->position_z,
-                    player_world_x, player_world_z)) ||
-                actor_can_see_player(actor, world, player_world_x, player_world_z)) {
-                actor->ai_reaction_tics = enemy_reaction_delay(actor);
+            } else if (wolf_world_state_tile_area_joined_to_player(
+                           world, actor->tile_x, actor->tile_y)) {
+                /*
+                 * SightPlayer: noise reaches every enemy in an area joined to
+                 * the player's, whether or not it can see them. An ambusher
+                 * ignores noise until it has seen the player once.
+                 */
+                bool noticed;
+
+                if (actor->ambush) {
+                    noticed = actor_can_see_player(
+                        actor, world, player_world_x, player_world_z);
+                    if (noticed) {
+                        actor->ambush = false;
+                    }
+                } else {
+                    noticed = player_made_noise || actor_can_see_player(
+                        actor, world, player_world_x, player_world_z);
+                }
+                if (noticed) {
+                    actor->ai_reaction_tics = enemy_reaction_delay(actor);
+                }
             }
         } else {
             if (enemy_state_is_shooting(&profile, actor->state_id)) {
@@ -1021,31 +1119,37 @@ bool wolf_enemy_ai_update_tic(
                     actor->ai_action_fired = true;
                     enemy_shoot_player(
                         actor, &profile, world, player_world_x, player_world_z,
-                        player_yaw_radians, difficulty, player_is_moving, events);
+                        player_yaw_radians, difficulty, player_is_running, events);
                 }
             } else if (!enemy_state_is_pain_or_dead(&profile, actor->state_id)) {
                 bool dodge = false;
 
-                if (actor->ai_attack_cooldown > 0u) {
-                    --actor->ai_attack_cooldown;
-                } else {
-                    actor->ai_attack_cooldown = 8u;
-                    if (has_line_of_sight(
-                            world, actor->position_x, actor->position_z,
-                            player_world_x, player_world_z)) {
-                        int distance = chebyshev_tile_distance(
-                            actor, world, player_world_x, player_world_z);
-                        int chance = distance <= 1 ? 300 : 16 / distance;
+                /*
+                 * T_Chase rolls for an attack on every tic it thinks, with a
+                 * per-tic chance of (tics << 4) / dist. Point-blank (same tile,
+                 * or adjacent and within a quarter tile of the step's end)
+                 * always attacks.
+                 */
+                if (has_line_of_sight(
+                        world, actor->position_x, actor->position_z,
+                        player_world_x, player_world_z)) {
+                    int distance = chebyshev_tile_distance(
+                        actor, world, player_world_x, player_world_z);
+                    int chance = distance == 0 ||
+                        (distance == 1 &&
+                         remaining_step_distance_tiles(actor, world) <
+                            WOLF_ENEMY_POINT_BLANK_STEP_TILES)
+                        ? 300
+                        : 16 / distance;
 
-                        dodge = true;
-                        if ((int)actor_random_byte(actor) < chance) {
-                            face_player(actor, player_world_x, player_world_z);
-                            (void)wolf_actor_movement_set_direction(
-                                actor, WOLF_ACTOR_DIRECTION_NONE);
-                            (void)wolf_actor_collection_set_state(
-                                actor, profile.shoot_first);
-                            continue;
-                        }
+                    dodge = true;
+                    if ((int)actor_random_byte(actor) < chance) {
+                        face_player(actor, player_world_x, player_world_z);
+                        (void)wolf_actor_movement_set_direction(
+                            actor, WOLF_ACTOR_DIRECTION_NONE);
+                        (void)wolf_actor_collection_set_state(
+                            actor, profile.shoot_first);
+                        continue;
                     }
                 }
                 choose_enemy_chase_step(
